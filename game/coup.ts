@@ -358,7 +358,7 @@ export class CoupGame {
 
   applyAction(action: Action): void {
     const { action: execute, target, source } = action;
-    const logTarget = target ? ` on ${target}` : "";
+    const logTarget = target ? ` em ${target}` : "";
     this.addLog(`${source} usou ${execute}${logTarget}`);
 
     switch (execute) {
