@@ -39,7 +39,7 @@ export function buildDeck(): Influence[] {
 export function shuffleArray<T>(arr: T[]): T[] {
   for (let i = 0; i < arr.length * 2; i++) {
     const one = i % arr.length;
-    const two = Math.floor(Math.random() * (arr.length - 1));
+    const two = Math.floor(Math.random() * arr.length);
     [arr[one], arr[two]] = [arr[two], arr[one]];
   }
   return arr;

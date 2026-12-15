@@ -149,10 +149,10 @@ function openSocket(gameSocket: GameNamespace, namespace: string): void {
       if (disconnected) {
         gameSocket.emit(
           "g-addLog",
-          `${JSON.stringify(disconnected.player)} has disconnected`
+          `${JSON.stringify(disconnected.player)} desconectou`
         );
-        gameSocket.emit("g-addLog", "Please recreate the game.");
-        gameSocket.emit("g-addLog", "Sorry for the inconvenience (シ_ _)シ");
+        gameSocket.emit("g-addLog", "Por favor, recrie a partida.");
+        gameSocket.emit("g-addLog", "Desculpe pelo inconveniente (シ_ _)シ");
         disconnected.player = "";
         if (socket.id === partyLeader) {
           console.log("Leader has disconnected");
@@ -173,9 +173,7 @@ function openSocket(gameSocket: GameNamespace, namespace: string): void {
   const checkEmptyInterval = setInterval(() => {
     if (gameSocket.sockets.size === 0) {
       io._nsps.delete(namespace);
-      if (namespaces[namespace] != null) {
-        delete namespaces[namespace.substring(1)];
-      }
+      delete namespaces[namespace.substring(1)];
       clearInterval(checkEmptyInterval);
       console.log(namespace + "deleted");
     }
