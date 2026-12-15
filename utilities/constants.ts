@@ -78,7 +78,7 @@ export const Actions: Record<ActionName, ActionConfig> = {
   },
   steal: {
     influence: CardNames.CAPTAIN,
-    blockableBy: [CardNames.AMBASSADOR, CardNames.AMBASSADOR],
+    blockableBy: [CardNames.AMBASSADOR, CardNames.CAPTAIN],
     isChallengeable: true,
     moneyDelta: 2,
   },

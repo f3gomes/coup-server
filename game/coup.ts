@@ -210,7 +210,7 @@ export class CoupGame {
         (revealedCard === "ambassador" || revealedCard === "captain"));
 
     if (isBlockProven) {
-      this.addLog(`${challenger} falhou em bloquear ${challengee}`);
+      this.addLog(`${challenger} falhou em contestar o bloqueio de ${challengee}`);
       this.replaceInfluence(challengeeIndex, revealedCard);
       this.updatePlayers();
       this.openChooseInfluence(challenger);
