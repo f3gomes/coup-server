@@ -22,24 +22,24 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
  */
 
-const CardNames = {
+import type { ActionName, CounterActionName, Influence } from "../types";
+
+export const CardNames = {
   DUKE: "duke",
   ASSASSIN: "assassin",
   CAPTAIN: "captain",
   AMBASSADOR: "ambassador",
   CONTESSA: "contessa",
-  values: function () {
-    return [
-      this.DUKE,
-      this.ASSASSIN,
-      this.CAPTAIN,
-      this.AMBASSADOR,
-      this.CONTESSA,
-    ];
-  },
-};
+} as const;
 
-const Actions = {
+interface ActionConfig {
+  influence: Influence | "all";
+  blockableBy: Influence[];
+  isChallengeable: boolean;
+  moneyDelta: number;
+}
+
+export const Actions: Record<ActionName, ActionConfig> = {
   income: {
     influence: "all",
     blockableBy: [],
@@ -84,7 +84,10 @@ const Actions = {
   },
 };
 
-const CounterActions = {
+export const CounterActions: Record<
+  CounterActionName,
+  { influences: Influence[] }
+> = {
   block_foreign_aid: {
     influences: [CardNames.DUKE],
   },
@@ -94,10 +97,4 @@ const CounterActions = {
   block_assassinate: {
     influences: [CardNames.CONTESSA],
   },
-};
-
-module.exports = {
-  CardNames: CardNames,
-  Actions: Actions,
-  CounterActions: CounterActions,
 };

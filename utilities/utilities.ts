@@ -22,16 +22,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
  */
 
-function generateNamespace(length = 6) {
-  var result = "";
-  var characters = "ABCDEFGHIJKLMNPQRSTUVWXYZ123456789";
-  var charactersLength = characters.length;
-  for (var i = 0; i < length; i++) {
-    result += characters.charAt(Math.floor(Math.random() * charactersLength));
+export function generateNamespace(length = 6): string {
+  const characters = "ABCDEFGHIJKLMNPQRSTUVWXYZ123456789";
+  let result = "";
+  for (let i = 0; i < length; i++) {
+    result += characters.charAt(Math.floor(Math.random() * characters.length));
   }
   return result;
 }
-
-module.exports = {
-  generateNamespace: generateNamespace,
-};
