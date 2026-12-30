@@ -174,14 +174,13 @@ function openSocket(gameSocket: GameNamespace, namespace: string): void {
       console.log("disconnected: " + socket.id);
       const disconnected = players.find((x) => x.socket_id === socket.id);
       if (disconnected) {
-        gameSocket.emit(
-          "g-addLog",
-          `${JSON.stringify(disconnected.player)} desconectou`
-        );
-        gameSocket.emit("g-addLog", "Por favor, recrie a partida.");
-        gameSocket.emit("g-addLog", "Desculpe pelo inconveniente (シ_ _)シ");
+        if (started && disconnected.player !== "") {
+          gameSocket.emit("g-addLog", `${disconnected.player} desconectou`);
+        }
         disconnected.player = "";
-        if (socket.id === partyLeader) {
+        // After the start the leader is a player like the others, and the game
+        // goes on without them
+        if (!started && socket.id === partyLeader) {
           console.log("Leader has disconnected");
           gameSocket.emit("leaderDisconnect", "leader_disconnected");
           isClosed = true;

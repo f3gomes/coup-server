@@ -116,11 +116,23 @@ export class CoupGame {
       socket.on("g-playAgain", () => {
         if (!this.isPlayAgainOpen) return;
 
+        const connected = this.players.filter((x) =>
+          this.gameSocket.sockets.has(x.socketID)
+        );
+        if (connected.length < 2) {
+          this.addLog("Não há jogadores suficientes. Crie outra sala.");
+          return;
+        }
+
+        this.players = connected;
+        this.nameIndexMap = gameUtils.buildNameIndexMap(connected);
         this.isPlayAgainOpen = false;
         this.resetGame(Math.floor(Math.random() * this.players.length));
         this.updatePlayers();
         this.playTurn();
       });
+
+      socket.on("disconnect", () => this.removePlayer(player));
 
       // Sent when the player picks a paid action, before choosing the target
       socket.on("g-deductCoins", (res) => {
@@ -279,6 +291,59 @@ export class CoupGame {
         this.nextTurn();
       });
     });
+  }
+
+  /** Takes a player that disconnected out of the game, whatever the moment. */
+  removePlayer(player: Player): void {
+    if (player.isDead || this.isPlayAgainOpen) return;
+
+    const { name } = player;
+    if (this.isTurnOf(player)) this.isActionOpen = false;
+    this.pendingInfluenceLosses.delete(name);
+    this.deck.push(...player.influences);
+    player.influences = [];
+    if (this.pendingExchange?.source === name) {
+      this.deck.push(...this.pendingExchange.drawn);
+      this.pendingExchange = null;
+    }
+    this.deck = gameUtils.shuffleArray(this.deck);
+
+    this.eliminatePlayers();
+    if (this.aliveCount <= 1) {
+      this.endGame();
+      return;
+    }
+    this.updatePlayers();
+
+    const vote = this.pendingVote;
+    if (vote) {
+      const { action, counterAction } = vote;
+      if ([action.source, action.target, counterAction?.source].includes(name)) {
+        this.closeVote();
+        this.dropMove(name, action);
+      } else {
+        this.acceptVote(player);
+      }
+    } else if (this.pendingReveal?.challengee === name) {
+      const { action } = this.pendingReveal;
+      this.pendingReveal = null;
+      this.dropMove(name, action);
+    } else if (!this.isActionOpen) {
+      this.nextTurn();
+    }
+  }
+
+  /** Settles an action when its source, target or blocker has left. */
+  dropMove(name: string, action: Action): void {
+    if (action.source === name) {
+      this.nextTurn();
+    } else if (action.target === name) {
+      this.addMoney(action.source, this.paidCoins);
+      this.nextTurn();
+    } else {
+      // Only the block is gone, so the action goes on
+      this.applyAction(action);
+    }
   }
 
   isTurnOf(player: Player): boolean {
@@ -442,6 +507,8 @@ export class CoupGame {
 
   openChooseInfluence(name: string): void {
     if (this.pendingInfluenceLosses.has(name)) return;
+    // Happens when the player has left in the meantime
+    if (!this.findPlayer(name)?.influences.length) return;
 
     this.pendingInfluenceLosses.add(name);
     this.gameSocket.to(this.nameSocketMap[name]).emit("g-chooseInfluence");
@@ -520,6 +587,12 @@ export class CoupGame {
 
   applyAction(action: Action): void {
     const { action: execute, target, source } = action;
+    // The source may have left while a block was being challenged
+    if (this.findPlayer(source)?.isDead) {
+      this.nextTurn();
+      return;
+    }
+
     const logTarget = target ? ` em ${target}` : "";
     this.addLog(`${source} usou ${execute}${logTarget}`);
 
@@ -578,8 +651,22 @@ export class CoupGame {
       return;
     }
 
+    this.eliminatePlayers();
+    if (this.aliveCount <= 1) {
+      this.endGame();
+      return;
+    }
+
+    this.updatePlayers();
+    do {
+      this.currentPlayer = (this.currentPlayer + 1) % this.players.length;
+    } while (this.players[this.currentPlayer].isDead);
+    this.playTurn();
+  }
+
+  /** Takes out the players that have no influences left. */
+  eliminatePlayers(): void {
     this.players.forEach((x) => {
-      console.log(x.influences);
       if (x.influences.length === 0 && !x.isDead) {
         this.addLog(`${x.name} está fora!`);
         this.aliveCount -= 1;
@@ -587,19 +674,24 @@ export class CoupGame {
         x.money = 0;
       }
     });
-    this.updatePlayers();
+  }
 
-    if (this.aliveCount === 1) {
-      const winner =
-        this.players.findLast((x) => x.influences.length > 0)?.name ?? null;
-      this.isPlayAgainOpen = true;
-      this.gameSocket.emit("g-gameOver", winner);
-    } else {
-      do {
-        this.currentPlayer = (this.currentPlayer + 1) % this.players.length;
-      } while (this.players[this.currentPlayer].isDead);
-      this.playTurn();
+  /** Ends the game, even if decisions were still pending. */
+  endGame(): void {
+    if (this.pendingVote) this.closeVote();
+    if (this.pendingExchange) {
+      this.deck.push(...this.pendingExchange.drawn);
+      this.pendingExchange = null;
     }
+    this.isActionOpen = false;
+    this.pendingReveal = null;
+    this.pendingInfluenceLosses.clear();
+    this.isPlayAgainOpen = true;
+    this.updatePlayers();
+    this.gameSocket.emit(
+      "g-gameOver",
+      this.players.find((x) => !x.isDead)?.name ?? null
+    );
   }
 
   playTurn(): void {
