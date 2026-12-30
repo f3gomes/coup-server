@@ -35,8 +35,10 @@ export interface Player {
   color: string;
 }
 
-/** Player as broadcast to the clients. */
-export type ExportedPlayer = Omit<Player, "socketID">;
+/** Player as sent to a client; the cards of the other players are null. */
+export type ExportedPlayer = Omit<Player, "socketID" | "influences"> & {
+  influences: (Influence | null)[];
+};
 
 /** Connection registered in a namespace; `player` is the chosen name. */
 export interface Connection {

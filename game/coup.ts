@@ -515,10 +515,11 @@ export class CoupGame {
   }
 
   updatePlayers(): void {
-    this.gameSocket.emit(
-      "g-updatePlayers",
-      gameUtils.exportPlayers(this.players)
-    );
+    this.players.forEach((x) => {
+      this.gameSocket
+        .to(x.socketID)
+        .emit("g-updatePlayers", gameUtils.exportPlayers(this.players, x));
+    });
   }
 
   reveal(

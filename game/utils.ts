@@ -99,7 +99,14 @@ export function buildPlayers(players: LobbyPlayer[]): Player[] {
   return gamePlayers;
 }
 
-/** Removes the data that must not be sent to the clients. */
-export function exportPlayers(players: Player[]): ExportedPlayer[] {
-  return players.map(({ socketID, ...player }) => player);
+/** Players as seen by one of them: only the number of cards of the others. */
+export function exportPlayers(
+  players: Player[],
+  viewer: Player
+): ExportedPlayer[] {
+  return players.map(({ socketID, influences, ...player }) => ({
+    ...player,
+    influences:
+      socketID === viewer.socketID ? influences : influences.map(() => null),
+  }));
 }
