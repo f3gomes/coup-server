@@ -138,6 +138,12 @@ function openSocket(gameSocket: GameNamespace, namespace: string): void {
     socket.on("startGameSignal", (players) => {
       if (isClosed) return;
 
+      // Someone may have left before the leader's list was updated
+      if (!players.every((x) => gameSocket.sockets.has(x.socketID))) {
+        updatePartyList();
+        return;
+      }
+
       started = true;
       gameSocket.emit("startGame");
       startGame(players, gameSocket, namespace);

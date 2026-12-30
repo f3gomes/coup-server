@@ -46,7 +46,8 @@ export class CoupGame {
   counterActions = constants.CounterActions;
   isChallengeBlockOpen = false;
   isRevealOpen = false;
-  isChooseInfluenceOpen = false;
+  /** Names of the players that still have to choose an influence to lose. */
+  pendingInfluenceLosses = new Set<string>();
   isExchangeOpen = false;
   isPlayAgainOpen = false;
   aliveCount = 0;
@@ -64,7 +65,7 @@ export class CoupGame {
     this.currentPlayer = startingPlayer;
     this.isChallengeBlockOpen = false;
     this.isRevealOpen = false;
-    this.isChooseInfluenceOpen = false;
+    this.pendingInfluenceLosses.clear();
     this.isExchangeOpen = false;
     this.aliveCount = this.players.length;
     this.votes = 0;
@@ -178,12 +179,12 @@ export class CoupGame {
       });
 
       socket.on("g-chooseInfluenceDecision", (res) => {
-        if (!this.isChooseInfluenceOpen) return;
+        if (!this.pendingInfluenceLosses.has(res.playerName)) return;
 
         const playerIndex = this.nameIndexMap[res.playerName];
         this.addLog(`${res.playerName} perdeu a carta ${res.influence}`);
         this.returnToDeck(playerIndex, res.influence);
-        this.isChooseInfluenceOpen = false;
+        this.pendingInfluenceLosses.delete(res.playerName);
         this.nextTurn();
       });
 
@@ -237,9 +238,10 @@ export class CoupGame {
         prevAction.target === challenger &&
         this.players[challengerIndex].influences.length === 2
       ) {
-        this.deck.push(this.players[challengeeIndex].influences[0]);
-        this.deck = gameUtils.shuffleArray(this.deck);
-        this.players[challengerIndex].influences.splice(0, 1);
+        this.returnToDeck(
+          challengerIndex,
+          this.players[challengerIndex].influences[0]
+        );
       }
       this.updatePlayers();
       this.openChooseInfluence(challenger);
@@ -302,7 +304,9 @@ export class CoupGame {
   }
 
   openChooseInfluence(name: string): void {
-    this.isChooseInfluenceOpen = true;
+    if (this.pendingInfluenceLosses.has(name)) return;
+
+    this.pendingInfluenceLosses.add(name);
     this.gameSocket.to(this.nameSocketMap[name]).emit("g-chooseInfluence");
   }
 
@@ -377,7 +381,12 @@ export class CoupGame {
       case "coup":
       case "assassinate": {
         const targetPlayer = this.findPlayer(target);
-        if (targetPlayer) this.openChooseInfluence(targetPlayer.name);
+        // The target may have just lost the last influence in a challenge
+        if (targetPlayer && targetPlayer.influences.length > 0) {
+          this.openChooseInfluence(targetPlayer.name);
+        } else {
+          this.nextTurn();
+        }
         break;
       }
       case "exchange": {
@@ -404,13 +413,13 @@ export class CoupGame {
   nextTurn(): void {
     console.log(
       !this.isChallengeBlockOpen,
-      !this.isChooseInfluenceOpen,
+      this.pendingInfluenceLosses.size === 0,
       !this.isExchangeOpen,
       !this.isRevealOpen
     );
     if (
       this.isChallengeBlockOpen ||
-      this.isChooseInfluenceOpen ||
+      this.pendingInfluenceLosses.size > 0 ||
       this.isExchangeOpen ||
       this.isRevealOpen
     ) {
