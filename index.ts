@@ -12,11 +12,16 @@ import type {
 import * as utilities from "./utilities/utilities";
 
 const port = process.env.PORT || 8000;
+const appUrl = process.env.APP_URL;
+
+if (!appUrl) {
+  console.warn("APP_URL is not set: browsers will block the HTTP routes (CORS)");
+}
 
 const app = express();
 
 app.use((req, res, next) => {
-  res.setHeader("Access-Control-Allow-Origin", process.env.APP_URL!);
+  if (appUrl) res.setHeader("Access-Control-Allow-Origin", appUrl);
   res.setHeader(
     "Access-Control-Allow-Methods",
     "GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS,CONNECT,TRACE"
@@ -57,7 +62,7 @@ app.get("/createNamespace", (req, res) => {
 
 app.get("/exists/:namespace", (req, res) => {
   const namespace = req.params.namespace;
-  res.json({ exists: namespace in namespaces });
+  res.json({ exists: Object.hasOwn(namespaces, namespace) });
 });
 
 app.get("/", (req, res) => {
@@ -81,6 +86,20 @@ function openSocket(gameSocket: GameNamespace, namespace: string): void {
       .filter((x) => x.name !== "");
     console.log(partyMembers);
     gameSocket.emit("partyUpdate", partyMembers);
+  };
+
+  /** Party members in the requested order, or null if the lists differ. */
+  const getTurnOrder = (requested: LobbyPlayer[]): PartyMember[] | null => {
+    if (!Array.isArray(requested)) return null;
+
+    const ids = [...new Set(requested.map((x) => x?.socketID))];
+    const order = ids.flatMap(
+      (id) => partyMembers.find((x) => x.socketID === id) ?? []
+    );
+    return order.length === requested.length &&
+      order.length === partyMembers.length
+      ? order
+      : null;
   };
 
   gameSocket.on("connection", (socket) => {
@@ -135,18 +154,20 @@ function openSocket(gameSocket: GameNamespace, namespace: string): void {
       gameSocket.to(players[index].socket_id).emit("readyConfirm");
     });
 
-    socket.on("startGameSignal", (players) => {
-      if (isClosed) return;
+    socket.on("startGameSignal", (requested) => {
+      if (isClosed || started || socket.id !== partyLeader) return;
 
-      // Someone may have left before the leader's list was updated
-      if (!players.every((x) => gameSocket.sockets.has(x.socketID))) {
+      // The leader only chooses the turn order. The list is outdated when
+      // someone has joined or left in the meantime
+      const order = getTurnOrder(requested);
+      if (!order || order.length < 2 || !order.every((x) => x.isReady)) {
         updatePartyList();
         return;
       }
 
       started = true;
       gameSocket.emit("startGame");
-      startGame(players, gameSocket, namespace);
+      startGame(order, gameSocket, namespace);
     });
 
     socket.on("disconnect", () => {
@@ -176,8 +197,14 @@ function openSocket(gameSocket: GameNamespace, namespace: string): void {
     });
   });
 
+  // Two checks in a row, so that a room that was just created is not deleted
+  // before its leader connects
+  let wasEmpty = false;
   const checkEmptyInterval = setInterval(() => {
-    if (gameSocket.sockets.size === 0) {
+    const isEmpty = gameSocket.sockets.size === 0;
+    if (!isEmpty || !wasEmpty) {
+      wasEmpty = isEmpty;
+    } else {
       io._nsps.delete(namespace);
       delete namespaces[namespace.substring(1)];
       clearInterval(checkEmptyInterval);
