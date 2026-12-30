@@ -45,6 +45,25 @@ export function shuffleArray<T>(arr: T[]): T[] {
   return arr;
 }
 
+/**
+ * Returns the cards left after removing the others, or null when they are not
+ * a list of cards contained in the first one.
+ */
+export function subtractCards(
+  cards: Influence[],
+  removed: Influence[] | undefined
+): Influence[] | null {
+  if (!Array.isArray(removed)) return null;
+
+  const left = [...cards];
+  for (const card of removed) {
+    const i = left.indexOf(card);
+    if (i === -1) return null;
+    left.splice(i, 1);
+  }
+  return left;
+}
+
 export function buildNameSocketMap(
   players: LobbyPlayer[]
 ): Record<string, string> {

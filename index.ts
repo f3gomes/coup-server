@@ -117,7 +117,7 @@ function openSocket(gameSocket: GameNamespace, namespace: string): void {
     // Once the leader leaves the room is closed, but the remaining sockets
     // may still send events
     socket.on("setName", (name) => {
-      if (isClosed) return;
+      if (isClosed || typeof name !== "string") return;
 
       console.log(started);
       const { socket_id } = players[index];
@@ -149,7 +149,7 @@ function openSocket(gameSocket: GameNamespace, namespace: string): void {
       if (isClosed) return;
 
       console.log(`${players[index].player} is ready`);
-      players[index].isReady = isReady;
+      players[index].isReady = isReady === true;
       updatePartyList();
       gameSocket.to(players[index].socket_id).emit("readyConfirm");
     });

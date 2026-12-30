@@ -25,14 +25,37 @@ SOFTWARE.
 import type {
   Action,
   CounterAction,
+  CounterActionName,
   GameNamespace,
   Influence,
   LobbyPlayer,
   Player,
-  RevealDecision,
+  RevealRequest,
 } from "../types";
 import * as constants from "../utilities/constants";
 import * as gameUtils from "./utils";
+
+const COUP_COST = 7;
+const ASSASSINATE_COST = 3;
+/** With this much money the only action allowed is the coup. */
+const FORCED_COUP_MONEY = 10;
+
+/** Action, or block of an action, waiting for the other players. */
+interface PendingVote {
+  action: Action;
+  /** Set when the vote is about blocking the action. */
+  counterAction: (CounterAction & { source: string }) | null;
+  /** Names of the players that have not answered yet. */
+  voters: Set<string>;
+}
+
+function isSameAction(received: Action | undefined, action: Action): boolean {
+  return (
+    received?.action === action.action &&
+    received.source === action.source &&
+    (received.target ?? null) === (action.target ?? null)
+  );
+}
 
 export class CoupGame {
   nameSocketMap: Record<string, string>;
@@ -44,14 +67,17 @@ export class CoupGame {
   winner = "";
   actions = constants.Actions;
   counterActions = constants.CounterActions;
-  isChallengeBlockOpen = false;
-  isRevealOpen = false;
+  /** Whether the current player still has to choose an action. */
+  isActionOpen = false;
+  /** Coins the current player has already paid for the action. */
+  paidCoins = 0;
+  pendingVote: PendingVote | null = null;
+  pendingReveal: RevealRequest | null = null;
   /** Names of the players that still have to choose an influence to lose. */
   pendingInfluenceLosses = new Set<string>();
-  isExchangeOpen = false;
+  pendingExchange: { source: string; drawn: Influence[] } | null = null;
   isPlayAgainOpen = false;
   aliveCount = 0;
-  votes = 0;
 
   constructor(players: LobbyPlayer[], gameSocket: GameNamespace) {
     this.nameSocketMap = gameUtils.buildNameSocketMap(players);
@@ -63,12 +89,13 @@ export class CoupGame {
 
   resetGame(startingPlayer = 0): void {
     this.currentPlayer = startingPlayer;
-    this.isChallengeBlockOpen = false;
-    this.isRevealOpen = false;
+    this.isActionOpen = false;
+    this.paidCoins = 0;
+    this.pendingVote = null;
+    this.pendingReveal = null;
     this.pendingInfluenceLosses.clear();
-    this.isExchangeOpen = false;
+    this.pendingExchange = null;
     this.aliveCount = this.players.length;
-    this.votes = 0;
     this.deck = gameUtils.buildDeck();
     this.players.forEach((x) => {
       x.money = 2;
@@ -77,9 +104,14 @@ export class CoupGame {
     });
   }
 
+  /**
+   * The clients only send decisions. Who sent it is known by the socket, and
+   * everything else is checked against the state kept here: decisions that do
+   * not fit what the server is waiting for are ignored.
+   */
   listen(): void {
-    this.players.forEach((x) => {
-      const socket = this.gameSocket.sockets.get(x.socketID)!;
+    this.players.forEach((player) => {
+      const socket = this.gameSocket.sockets.get(player.socketID)!;
 
       socket.on("g-playAgain", () => {
         if (!this.isPlayAgainOpen) return;
@@ -90,152 +122,257 @@ export class CoupGame {
         this.playTurn();
       });
 
+      // Sent when the player picks a paid action, before choosing the target
       socket.on("g-deductCoins", (res) => {
-        const sourceIndex = this.nameIndexMap[res.source];
-        this.players[sourceIndex].money -= res.amount;
+        const amount = res?.amount;
+        if (
+          !this.isTurnOf(player) ||
+          this.paidCoins > 0 ||
+          (amount !== COUP_COST && amount !== ASSASSINATE_COST) ||
+          amount > player.money ||
+          (amount !== COUP_COST && player.money >= FORCED_COUP_MONEY)
+        ) {
+          return;
+        }
+
+        this.paidCoins = amount;
+        player.money -= amount;
         this.updatePlayers();
       });
 
       socket.on("g-actionDecision", (res) => {
-        const { isChallengeable, blockableBy } =
-          this.actions[res.action.action];
+        if (!this.isTurnOf(player)) return;
 
-        if (isChallengeable) {
-          this.openChallenge(res.action, blockableBy.length > 0);
-        } else if (res.action.action === "foreign_aid") {
-          this.isChallengeBlockOpen = true;
-          this.gameSocket.emit("g-openBlock", res.action);
+        const action = this.parseAction(player, res?.action);
+        if (!action) {
+          this.retryAction(player);
+          return;
+        }
+
+        this.isActionOpen = false;
+        const { isChallengeable, blockableBy } = this.actions[action.action];
+        if (isChallengeable || blockableBy.length > 0) {
+          this.openActionVote(action);
         } else {
-          this.applyAction(res.action);
+          this.applyAction(action);
         }
       });
 
       socket.on("g-challengeDecision", (res) => {
-        if (!this.isChallengeBlockOpen) return;
+        const vote = this.pendingVote;
+        if (
+          !vote?.voters.has(player.name) ||
+          vote.counterAction ||
+          !this.actions[vote.action.action].isChallengeable ||
+          !isSameAction(res?.action, vote.action)
+        ) {
+          return;
+        }
 
         if (res.isChallenging) {
-          this.closeChallenge();
-          this.addLog(`${res.challenger} contestou ${res.challengee}`);
-          this.reveal(res.action, null, res.challengee, res.challenger, false);
-        } else if (this.isLastVote()) {
-          this.closeChallenge();
-          this.applyAction(res.action);
+          this.closeVote();
+          this.addLog(`${player.name} contestou ${vote.action.source}`);
+          this.reveal(vote.action, null, vote.action.source, player.name);
         } else {
-          this.votes += 1;
+          this.acceptVote(player);
         }
       });
 
       socket.on("g-blockChallengeDecision", (res) => {
-        if (!this.isChallengeBlockOpen) return;
+        const vote = this.pendingVote;
+        if (!vote?.voters.has(player.name) || !vote.counterAction) return;
 
-        if (res.isChallenging) {
-          this.closeChallenge();
-          this.addLog(
-            `${res.challenger} contestou o bloqueio de ${res.challengee}`
-          );
-          this.reveal(
-            res.prevAction,
-            res.counterAction,
-            res.challengee,
-            res.challenger,
-            true
-          );
-        } else if (this.isLastVote()) {
-          this.closeChallenge();
-          this.nextTurn();
+        if (res?.isChallenging) {
+          const blocker = vote.counterAction.source;
+          this.closeVote();
+          this.addLog(`${player.name} contestou o bloqueio de ${blocker}`);
+          this.reveal(vote.action, vote.counterAction, blocker, player.name);
         } else {
-          this.votes += 1;
+          this.acceptVote(player);
         }
       });
 
       socket.on("g-blockDecision", (res) => {
-        if (!this.isChallengeBlockOpen) return;
+        const vote = this.pendingVote;
+        if (
+          !vote?.voters.has(player.name) ||
+          vote.counterAction ||
+          !this.canBlock(player, vote.action) ||
+          !isSameAction(
+            res?.isBlocking ? res.prevAction : res?.action,
+            vote.action
+          )
+        ) {
+          return;
+        }
 
         if (res.isBlocking) {
-          this.closeChallenge();
-          this.addLog(`${res.blocker} bloqueou ${res.blockee}`);
-          this.openBlockChallenge(
-            res.counterAction,
-            res.blockee,
-            res.prevAction
+          const claim = this.actions[vote.action.action].blockableBy.find(
+            (x) => x === res.counterAction?.claim
           );
-        } else if (this.isLastVote()) {
-          this.closeChallenge();
-          this.applyAction(res.action);
+          if (!claim) return;
+
+          this.closeVote();
+          this.addLog(`${player.name} bloqueou ${vote.action.source}`);
+          this.openBlockVote(vote.action, {
+            counterAction: `block_${vote.action.action}` as CounterActionName,
+            claim,
+            source: player.name,
+          });
         } else {
-          this.votes += 1;
+          this.acceptVote(player);
         }
       });
 
       socket.on("g-revealDecision", (res) => {
-        if (!this.isRevealOpen) return;
+        const request = this.pendingReveal;
+        if (request?.challengee !== player.name) return;
 
-        this.isRevealOpen = false;
-        if (res.isBlock) {
-          this.resolveBlockReveal(res);
+        const revealedCard = res?.revealedCard;
+        if (!player.influences.includes(revealedCard)) {
+          this.gameSocket.to(player.socketID).emit("g-chooseReveal", request);
+          return;
+        }
+
+        this.pendingReveal = null;
+        if (request.counterAction) {
+          this.resolveBlockReveal(revealedCard, request, request.counterAction);
         } else {
-          this.resolveActionReveal(res);
+          this.resolveActionReveal(revealedCard, request);
         }
       });
 
       socket.on("g-chooseInfluenceDecision", (res) => {
-        if (!this.pendingInfluenceLosses.has(res.playerName)) return;
+        if (!this.pendingInfluenceLosses.has(player.name)) return;
 
-        const playerIndex = this.nameIndexMap[res.playerName];
-        this.addLog(`${res.playerName} perdeu a carta ${res.influence}`);
-        this.returnToDeck(playerIndex, res.influence);
-        this.pendingInfluenceLosses.delete(res.playerName);
+        const influence = res?.influence;
+        if (!player.influences.includes(influence)) {
+          this.gameSocket.to(player.socketID).emit("g-chooseInfluence");
+          return;
+        }
+
+        this.addLog(`${player.name} perdeu a carta ${influence}`);
+        this.returnToDeck(this.nameIndexMap[player.name], influence);
+        this.pendingInfluenceLosses.delete(player.name);
         this.nextTurn();
       });
 
       socket.on("g-chooseExchangeDecision", (res) => {
-        if (!this.isExchangeOpen) return;
+        const exchange = this.pendingExchange;
+        if (exchange?.source !== player.name) return;
 
-        const playerIndex = this.nameIndexMap[res.playerName];
-        this.players[playerIndex].influences = res.kept;
-        this.deck.push(res.putBack[0], res.putBack[1]);
-        this.deck = gameUtils.shuffleArray(this.deck);
-        this.isExchangeOpen = false;
+        const kept = res?.kept;
+        const putBack = gameUtils.subtractCards(
+          [...player.influences, ...exchange.drawn],
+          kept
+        );
+        if (!putBack || kept.length !== player.influences.length) {
+          this.gameSocket
+            .to(player.socketID)
+            .emit("g-openExchange", exchange.drawn);
+          return;
+        }
+
+        player.influences = [...kept];
+        this.deck = gameUtils.shuffleArray([...this.deck, ...putBack]);
+        this.pendingExchange = null;
         this.nextTurn();
       });
     });
   }
 
-  /** Resolves the card revealed by a player whose block was challenged. */
-  resolveBlockReveal(res: Extract<RevealDecision, { isBlock: true }>): void {
-    const { revealedCard, counterAction, challengee, challenger } = res;
-    const challengeeIndex = this.nameIndexMap[challengee];
-    const isBlockProven =
-      revealedCard === counterAction.claim ||
-      (counterAction.counterAction === "block_steal" &&
-        (revealedCard === "ambassador" || revealedCard === "captain"));
+  isTurnOf(player: Player): boolean {
+    return this.isActionOpen && this.players[this.currentPlayer] === player;
+  }
 
-    if (isBlockProven) {
+  /**
+   * Builds the action from what the client sent. Returns null when the player
+   * cannot do it: unknown action, invalid target or not paid for.
+   */
+  parseAction(player: Player, received: Action | undefined): Action | null {
+    const name = received?.action;
+    if (typeof name !== "string" || !Object.hasOwn(this.actions, name)) {
+      return null;
+    }
+
+    const cost =
+      name === "coup" ? COUP_COST : name === "assassinate" ? ASSASSINATE_COST : 0;
+    if (this.paidCoins !== cost) return null;
+    if (name !== "coup" && player.money + cost >= FORCED_COUP_MONEY) return null;
+
+    if (name !== "coup" && name !== "assassinate" && name !== "steal") {
+      return { action: name, target: null, source: player.name };
+    }
+    const target = this.findPlayer(received?.target);
+    if (!target || target.isDead || target === player) return null;
+    return { action: name, target: target.name, source: player.name };
+  }
+
+  /** Refunds what was paid and asks for the action again. */
+  retryAction(player: Player): void {
+    player.money += this.paidCoins;
+    this.paidCoins = 0;
+    this.updatePlayers();
+    this.gameSocket.to(player.socketID).emit("g-chooseAction");
+  }
+
+  /** Anyone can block foreign aid; the other actions, only their target. */
+  canBlock(player: Player, action: Action): boolean {
+    return (
+      this.actions[action.action].blockableBy.length > 0 &&
+      (action.action === "foreign_aid" || action.target === player.name)
+    );
+  }
+
+  /** Counts a player that accepted; the last one settles the vote. */
+  acceptVote(player: Player): void {
+    const vote = this.pendingVote;
+    if (!vote) return;
+
+    vote.voters.delete(player.name);
+    if (vote.voters.size > 0) return;
+
+    this.closeVote();
+    if (vote.counterAction) {
+      this.nextTurn();
+    } else {
+      this.applyAction(vote.action);
+    }
+  }
+
+  /** Resolves the card revealed by a player whose block was challenged. */
+  resolveBlockReveal(
+    revealedCard: Influence,
+    request: RevealRequest,
+    { counterAction }: CounterAction
+  ): void {
+    const { action, challengee, challenger } = request;
+
+    if (this.counterActions[counterAction].influences.includes(revealedCard)) {
       this.addLog(`${challenger} falhou em contestar o bloqueio de ${challengee}`);
-      this.replaceInfluence(challengeeIndex, revealedCard);
+      this.replaceInfluence(this.nameIndexMap[challengee], revealedCard);
       this.updatePlayers();
       this.openChooseInfluence(challenger);
       this.nextTurn();
     } else {
-      this.loseChallenge(res);
-      this.applyAction(res.prevAction);
+      this.loseChallenge(revealedCard, request);
+      this.applyAction(action);
     }
   }
 
   /** Resolves the card revealed by a player whose action was challenged. */
-  resolveActionReveal(res: RevealDecision): void {
-    const { revealedCard, prevAction, challengee, challenger } = res;
-    const challengeeIndex = this.nameIndexMap[challengee];
+  resolveActionReveal(revealedCard: Influence, request: RevealRequest): void {
+    const { action, challengee, challenger } = request;
     const challengerIndex = this.nameIndexMap[challenger];
 
-    if (revealedCard === this.actions[prevAction.action].influence) {
+    if (revealedCard === this.actions[action.action].influence) {
       this.addLog(`${challenger} falhou em contestar ${challengee}`);
-      this.replaceInfluence(challengeeIndex, revealedCard);
+      this.replaceInfluence(this.nameIndexMap[challengee], revealedCard);
 
       // Wrongly challenging your own assassination costs both influences
       if (
         revealedCard === "assassin" &&
-        prevAction.target === challenger &&
+        action.target === challenger &&
         this.players[challengerIndex].influences.length === 2
       ) {
         this.returnToDeck(
@@ -245,18 +382,23 @@ export class CoupGame {
       }
       this.updatePlayers();
       this.openChooseInfluence(challenger);
-      this.applyAction(prevAction);
+      this.applyAction(action);
     } else {
-      this.loseChallenge(res);
+      this.loseChallenge(revealedCard, request);
       this.nextTurn();
     }
   }
 
   /** The challengee was bluffing and loses the revealed card. */
-  loseChallenge({ revealedCard, challengee, challenger }: RevealDecision): void {
+  loseChallenge(
+    revealedCard: Influence,
+    { challengee, challenger }: RevealRequest
+  ): void {
     this.addLog(`${challenger} contestou ${challengee}`);
     this.addLog(`${challengee} perdeu a carta ${revealedCard}`);
     this.returnToDeck(this.nameIndexMap[challengee], revealedCard);
+    // The challengee may have to choose another card to lose right after this
+    this.updatePlayers();
   }
 
   drawCard(): Influence {
@@ -283,11 +425,6 @@ export class CoupGame {
     if (this.returnToDeck(playerIndex, influence)) {
       this.players[playerIndex].influences.push(this.drawCard());
     }
-  }
-
-  /** Everyone but the acting player votes, hence aliveCount - 1. */
-  isLastVote(): boolean {
-    return this.votes + 1 === this.aliveCount - 1;
   }
 
   addLog(message: string): void {
@@ -321,42 +458,63 @@ export class CoupGame {
     action: Action,
     counterAction: CounterAction | null,
     challengee: string,
-    challenger: string,
-    isBlock: boolean
+    challenger: string
   ): void {
-    this.isRevealOpen = true;
-    this.gameSocket.to(this.nameSocketMap[challengee]).emit("g-chooseReveal", {
+    this.pendingReveal = {
       action,
       counterAction,
       challengee,
       challenger,
-      isBlock,
-    });
+      isBlock: counterAction !== null,
+    };
+    this.gameSocket
+      .to(this.nameSocketMap[challengee])
+      .emit("g-chooseReveal", this.pendingReveal);
   }
 
-  closeChallenge(): void {
-    this.isChallengeBlockOpen = false;
-    this.votes = 0;
+  closeVote(): void {
+    this.pendingVote = null;
     this.gameSocket.emit("g-closeChallenge");
     this.gameSocket.emit("g-closeBlock");
     this.gameSocket.emit("g-closeBlockChallenge");
   }
 
-  openChallenge(action: Action, isBlockable: boolean): void {
-    this.isChallengeBlockOpen = true;
-    if (isBlockable && action.target != null) {
-      const target = this.findPlayer(action.target) ?? this.players[0];
+  /** Everyone alive votes, except the player whose move is being voted. */
+  getVoters(except: string): Set<string> {
+    return new Set(
+      this.players
+        .filter((x) => !x.isDead && x.name !== except)
+        .map((x) => x.name)
+    );
+  }
+
+  openActionVote(action: Action): void {
+    this.pendingVote = {
+      action,
+      counterAction: null,
+      voters: this.getVoters(action.source),
+    };
+    if (action.action === "foreign_aid") {
+      this.gameSocket.emit("g-openBlock", action);
+      return;
+    }
+
+    const target = this.findPlayer(action.target);
+    if (target && this.canBlock(target, action)) {
       this.gameSocket.to(target.socketID).emit("g-openBlock", action);
     }
     this.gameSocket.emit("g-openChallenge", action);
   }
 
-  openBlockChallenge(
-    counterAction: CounterAction,
-    blockee: string,
-    prevAction: Action
+  openBlockVote(
+    prevAction: Action,
+    counterAction: CounterAction & { source: string }
   ): void {
-    this.isChallengeBlockOpen = true;
+    this.pendingVote = {
+      action: prevAction,
+      counterAction,
+      voters: this.getVoters(counterAction.source),
+    };
     this.gameSocket.emit("g-openBlockChallenge", { counterAction, prevAction });
   }
 
@@ -391,7 +549,7 @@ export class CoupGame {
       }
       case "exchange": {
         const drawTwo = [this.drawCard(), this.drawCard()];
-        this.isExchangeOpen = true;
+        this.pendingExchange = { source, drawn: drawTwo };
         this.gameSocket
           .to(this.nameSocketMap[source])
           .emit("g-openExchange", drawTwo);
@@ -411,17 +569,11 @@ export class CoupGame {
   }
 
   nextTurn(): void {
-    console.log(
-      !this.isChallengeBlockOpen,
-      this.pendingInfluenceLosses.size === 0,
-      !this.isExchangeOpen,
-      !this.isRevealOpen
-    );
     if (
-      this.isChallengeBlockOpen ||
+      this.pendingVote ||
+      this.pendingReveal ||
       this.pendingInfluenceLosses.size > 0 ||
-      this.isExchangeOpen ||
-      this.isRevealOpen
+      this.pendingExchange
     ) {
       return;
     }
@@ -452,6 +604,8 @@ export class CoupGame {
 
   playTurn(): void {
     const { name, socketID } = this.players[this.currentPlayer];
+    this.isActionOpen = true;
+    this.paidCoins = 0;
     this.gameSocket.emit("g-updateCurrentPlayer", name);
     console.log(socketID);
     this.gameSocket.to(socketID).emit("g-chooseAction");
